@@ -1,0 +1,14 @@
+{
+  "id": "yuanzelei/mllab2026-frontier-256-vpred-adagn",
+  "title": "MLlab2026 Frontier 256 VPred AdaGN",
+  "code_file": "frontier_256_120.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": false,
+  "dataset_sources": [
+    "yuanzelei/mllab2026-flowers-subset"
+  ],
+  "machine_shape": "NvidiaTeslaT4"
+}

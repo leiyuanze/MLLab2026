@@ -1,114 +1,107 @@
 import os
+
 import torch
 import torch.nn.functional as F
 
 
+def _forward_loss(model, images, loss_fn):
+    outputs = model(images)
+    loss = loss_fn(outputs, images)
+    return outputs, loss
+
 
 def train(
-        optimizer, 
-        scheduler, 
-        model, 
-        training_dataloader, 
-        validation_dataloader,
-        num_epochs,
-        early_stopping_patience,
-        device,
-        model_save_root,
-        loss_fn=F.mse_loss
-    ):
-
-    model.train()
+    optimizer,
+    scheduler,
+    model,
+    training_dataloader,
+    validation_dataloader,
+    num_epochs,
+    early_stopping_patience,
+    device,
+    model_save_root,
+    loss_fn=F.mse_loss,
+):
     model_name = model.name
-    save_model_name = f"Best_{model_name}.pth"
     os.makedirs(model_save_root, exist_ok=True)
-    
-    min_valid_loss = float('inf')
-    # Training Loop
-    avg_train_loss = 10000.
-    avg_valid_loss = 10000.
+    best_pth_path = os.path.join(model_save_root, f"Best_{model_name}.pth")
+    best_pkl_path = os.path.join(model_save_root, f"BestModel_{model_name}.pkl")
+
+    best_valid_loss = float("inf")
+    best_epoch = -1
+    final_train_loss = float("inf")
+    last_valid_loss = float("inf")
     no_improve = 0
+
     for epoch in range(num_epochs):
         model.train()
-        train_losses = []
-        
-        # Adjust the learning rate
-        lr = scheduler(epoch)
+        learning_rate = scheduler(epoch)
         for param_group in optimizer.param_groups:
-            param_group["lr"] = lr
-        
-        step_num = len(training_dataloader)
-        
-        # Training all batches
+            param_group["lr"] = learning_rate
+
+        train_losses = []
+        train_sample_count = 0
         for images, _ in training_dataloader:
-            images = images.to(device)
-            '''
-            TODO: Implement the training loop.
-            
-            Steps:
-            1. Perform the forward pass to obtain the model's output.
-            2. Compute the loss based on the difference between the output and the input.
-            3. Backpropagate the loss to update the model's parameters.
-            '''
-            optimizer.zero_grad()
-            outputs = model(images)
-            loss = loss_fn(outputs, images)
+            images = images.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            _, loss = _forward_loss(model, images, loss_fn)
             loss.backward()
             optimizer.step()
-            
-            train_losses.append(loss.item())
-        avg_train_loss = sum(train_losses) / len(train_losses)
+            train_losses.append(loss.item() * images.shape[0])
+            train_sample_count += images.shape[0]
 
+        avg_train_loss = sum(train_losses) / train_sample_count
+        final_train_loss = avg_train_loss
 
-        # Validation every 3 epochs
         if epoch % 3 == 0:
             model.eval()
             valid_losses = []
+            valid_sample_count = 0
             with torch.no_grad():
                 for images, _ in validation_dataloader:
-                    images = images.to(device)
-                    '''
-                    TODO: Compute the validation loss.
-                    
-                    Steps:
-                    1. Perform the forward pass on validation data.
-                    2. Compute the validation loss.
-                    3. Record the loss for analysis.
-                    '''
-                    outputs = model(images)
-                    loss = loss_fn(outputs, images)
-                    
-                    valid_losses.append(loss.item())
-                avg_valid_loss = sum(valid_losses) / len(valid_losses)
-            
-            
-            '''
-            TODO: Save the model if validation performance improves.
-            
-            Steps:
-            1. Monitor the validation loss for improvement.
-            2. Save the model to the specified path if a new best validation loss is achieved.
-            '''
-            if avg_valid_loss < min_valid_loss:
-                min_valid_loss = avg_valid_loss
-                best_model_path = os.path.join(model_save_root, save_model_name)
-                torch.save(model.state_dict(), best_model_path)
+                    images = images.to(device, non_blocking=True)
+                    _, loss = _forward_loss(model, images, loss_fn)
+                    valid_losses.append(loss.item() * images.shape[0])
+                    valid_sample_count += images.shape[0]
+            last_valid_loss = sum(valid_losses) / valid_sample_count
+
+            if last_valid_loss < best_valid_loss:
+                best_valid_loss = last_valid_loss
+                best_epoch = epoch
                 no_improve = 0
+                state_dict = {
+                    key: value.detach().cpu()
+                    for key, value in model.state_dict().items()
+                }
+                torch.save(state_dict, best_pth_path)
+                torch.save(state_dict, best_pkl_path)
             else:
                 no_improve += 1
 
-            '''
-            TODO: Implement early stopping mechanism.
-            
-            Steps:
-            1. Keep track of validation loss improvements.
-            2. Stop training if no improvement is observed for a certain number of checks.
-            '''
+            print(
+                f"Epoch: {epoch}, Train Loss: {avg_train_loss}, "
+                f"Valid Loss: {last_valid_loss}"
+            )
+
             if no_improve >= early_stopping_patience:
                 print(
-                    f"Early stopping after epoch {epoch}: "
-                    f"validation loss did not improve for "
-                    f"{early_stopping_patience} checks."
+                    f"Early stopping after epoch {epoch}: validation loss did "
+                    f"not improve for {early_stopping_patience} checks."
                 )
                 break
-            
-        print(f"Epoch: {epoch}, Train Loss: {avg_train_loss}, Valid Loss: {avg_valid_loss}")
+        else:
+            print(
+                f"Epoch: {epoch}, Train Loss: {avg_train_loss}, "
+                f"Valid Loss: {last_valid_loss}"
+            )
+
+    model.load_state_dict(torch.load(best_pth_path, map_location=device))
+    print(
+        f"Best epoch: {best_epoch}, Final train loss: {final_train_loss}, "
+        f"Best validation loss: {best_valid_loss}"
+    )
+    return {
+        "best_epoch": best_epoch,
+        "final_train_loss": final_train_loss,
+        "valid_loss": best_valid_loss,
+    }

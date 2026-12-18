@@ -39,7 +39,9 @@ Steps:
 '''
 with torch.no_grad():
     latent_vectors = torch.randn(10, ENCODING_DIM, device=device)
-    random_images = model.decoder(latent_vectors).clamp(0.0, 1.0).cpu()
+    random_images = model.decoder(latent_vectors)
+    random_images = random_images.reshape(10, 3, 24, 24)
+    random_images = random_images.clamp(0.0, 1.0).cpu()
 
 # Save the 10 random images in one figure
 fig = plt.figure(figsize=(10, 1))

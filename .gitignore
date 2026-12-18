@@ -8,8 +8,19 @@ __pycache__/
 
 # Temporary files
 tmp/
+submission_stage/
+Lab-NN_submission.zip
 kaggle/smoke_output*/
 kaggle/highres_output/
+Lab-NN/report_frontier/report.aux
+Lab-NN/report_frontier/report.bbl
+Lab-NN/report_frontier/report.blg
+Lab-NN/report_frontier/report.brf
+Lab-NN/report_frontier/report.fdb_latexmk
+Lab-NN/report_frontier/report.fls
+Lab-NN/report_frontier/report.log
+Lab-NN/report_frontier/report.out
+Lab-NN/report_frontier/report.xdv
 
 # Operating-system and editor metadata
 .DS_Store

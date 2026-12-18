@@ -1,0 +1,383 @@
+\documentclass{article}
+
+\PassOptionsToPackage{numbers,compress}{natbib}
+\usepackage[final]{template22}
+\input{config.tex}
+
+\title{Class-Conditional Diffusion at 256$\times$256 with v-Prediction and AdaGN-Zero}
+
+\author{%
+  Yuanze Lei \quad 2510124204\\
+  Peking University
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report describes a class-conditional diffusion model trained from scratch on
+three flower categories at a native resolution of $256\times256$. The model extends
+the course DDPM implementation with separate time and class conditioning,
+AdaGN-Zero-style residual modulation, v-prediction, exponential moving average
+(EMA), classifier-free guidance, and deterministic DDIM sampling. A conditional
+convolutional U-Net with 16.0M parameters is trained for 120 epochs on 2,070 images
+and evaluated on 518 held-out images. The final training v-loss is 0.06477 and the
+best EMA validation v-loss is 0.06184. The resulting samples show substantially
+clearer petal boundaries, flower centers, and background structure than the earlier
+$64\times64$ version. The experiment demonstrates a complete conditional generation
+pipeline, but it does not establish state-of-the-art generative fidelity: no FID,
+KID, large-scale classifier consistency test, multi-seed study, or human evaluation
+is reported.
+\end{abstract}
+
+\section{Task and Scope}\label{sec:task}
+
+The base assignment implements an unconditional denoising diffusion probabilistic
+model (DDPM) on a small flower dataset. The bonus task asks for a substantive
+extension beyond the base model. This work chooses class-conditional generation:
+the trained model receives a flower label $y$ and should generate an image from
+$p_\theta(x\mid y)$ rather than from the class-mixture distribution $p_\theta(x)$.
+
+The dataset contains three categories: \emph{astilbe}, \emph{bellflower}, and
+\emph{calendula}. All source images are $256\times256$. The earlier experiment
+downsampled them to $64\times64$ to reduce computation. Here the native resolution
+is retained, since downsampling discards precisely the petal and center details that
+the extension is intended to improve.
+
+The objective is therefore not merely to make the loss decrease. The experiment
+tests whether a single conditional model can (i) train stably at higher resolution,
+(ii) use the requested label to change the generated class, and (iii) produce a
+meaningful reverse trajectory from noise to a flower-like image. Quality claims are
+kept within what the measurements support.
+
+\section{Diffusion Formulation}\label{sec:diffusion}
+
+\subsection{Forward process}
+
+Let $x_0$ be a clean image and $\epsilon\sim\mathcal N(0,I)$. A variance-preserving
+diffusion schedule defines
+\begin{equation}\label{eq:forward}
+  x_t=\alpha_t x_0+\sigma_t\epsilon,
+  \qquad
+  \alpha_t^2+\sigma_t^2=1,
+\end{equation}
+where $\alpha_t=\sqrt{\bar\alpha_t}$ and $\sigma_t=\sqrt{1-\bar\alpha_t}$.
+The training code uses a cosine schedule with 1,000 discrete steps
+\citep{ho2020ddpm,nichol2021improved}. The model is not run forward one step at a
+time during optimization. Instead, a random $t$ is sampled and $x_t$ is constructed
+directly from Eq.~\ref{eq:forward}, which is the standard efficient DDPM training
+procedure.
+
+\subsection{v-Prediction}
+
+The original course skeleton predicts the noise $\epsilon$. This experiment instead
+uses v-prediction \citep{salimans2022progressive}. Define
+\begin{equation}\label{eq:vtarget}
+  v_t=\alpha_t\epsilon-\sigma_t x_0.
+\end{equation}
+The target follows directly from differentiating the circular interpolation between
+data and noise. The network is trained by
+\begin{equation}\label{eq:vloss}
+  \mathcal L_v(\theta)
+  =
+  \left\|
+    v_\theta(x_t,t,y)-v_t
+  \right\|_2^2 .
+\end{equation}
+At sampling time, the network prediction $\hat v=v_\theta(x_t,t,y)$ recovers the
+clean image and noise through
+\begin{equation}\label{eq:vrecover}
+  \hat x_0=\alpha_t x_t-\sigma_t\hat v,
+  \qquad
+  \hat\epsilon=\sigma_t x_t+\alpha_t\hat v.
+\end{equation}
+Equations~\ref{eq:vtarget} and \ref{eq:vrecover} are implemented as an explicit
+unit test. This check is important because a superficially plausible sign error in
+the recovery formula produces valid tensors and a finite loss while sampling a
+different process.
+
+The motivation for v-prediction is scale balance. Near low noise, the target is
+close to the noise direction; near high noise, it is close to the clean-image
+direction. This parameterization often improves optimization at high noise levels.
+The v-loss cannot be numerically compared with an epsilon-prediction loss, because
+the two objectives have different targets.
+
+\subsection{Conditional reverse sampling}
+
+The sampler uses deterministic DDIM \citep{song2021ddim}. At each selected timestep,
+the model predicts $v$, Eq.~\ref{eq:vrecover} gives $\hat x_0$ and $\hat\epsilon$,
+and the next latent is
+\begin{equation}\label{eq:ddim}
+  x_{t-1}
+  =
+  \sqrt{\bar\alpha_{t-1}}\,\hat x_0
+  +
+  \sqrt{1-\bar\alpha_{t-1}}\,\hat\epsilon .
+\end{equation}
+The predicted clean image is clipped to $[-1,1]$ before this update. The reported
+experiment uses 100 DDIM steps rather than all 1,000 reverse steps.
+
+\section{Conditional Architecture}\label{sec:architecture}
+
+\subsection{Backbone}
+
+The denoiser is a conditional convolutional U-Net. A $256\times256\times3$ input is
+encoded at $128\times128$, $64\times64$, and $32\times32$ resolutions with channel
+widths 128, 256, and 256. The bottleneck contains two conditional residual blocks
+and a four-head self-attention block. The decoder mirrors the encoder with three
+transposed-convolution stages and skip connections. The output is a
+$256\times256\times3$ tensor with the same shape as the input.
+
+The self-attention is placed at the $32\times32$ bottleneck. At that resolution it
+contains 1,024 spatial tokens, enough for global interactions between distant
+petals and background regions without the quadratic cost of attention at
+$256\times256$. This follows the common practice of placing global attention at a
+low-resolution bottleneck \citep{dhariwal2021diffusion}.
+
+\subsection{Separate time and class conditions}
+
+The time condition uses a sinusoidal Fourier embedding followed by a two-layer MLP.
+The class condition uses a learnable embedding table with one vector per flower
+class plus one null vector for classifier-free guidance. Unlike the earlier model,
+the two vectors are not summed before entering the residual blocks:
+\begin{equation}\label{eq:conditions}
+  c_t=\operatorname{MLP}_t(\operatorname{Fourier}(t)),
+  \qquad
+  c_y=\operatorname{MLP}_y(\operatorname{Embedding}(y)).
+\end{equation}
+Each residual block receives both $c_t$ and $c_y$. This keeps the noise-level
+signal and the requested-class signal separate until they are used to modulate
+features.
+
+\subsection{AdaGN-Zero-style residual block}
+
+For a normalized feature map $h$, the time and class projections independently
+predict scale and shift:
+\begin{equation}\label{eq:modulation}
+  (\gamma_t,\beta_t)=W_t c_t,
+  \qquad
+  (\gamma_y,\beta_y)=W_y c_y,
+\end{equation}
+\begin{equation}\label{eq:adagn}
+  \tilde h
+  =
+  \operatorname{GroupNorm}(h)
+  \odot
+  \left(1+\gamma_t+\gamma_y\right)
+  +
+  \beta_t+\beta_y .
+\end{equation}
+After two convolutions, a separate gate is predicted:
+\begin{equation}\label{eq:gate}
+  g=\alpha_t(c_t)+\alpha_y(c_y),
+  \qquad
+  h_{\mathrm{out}}=h_{\mathrm{skip}}+g\odot h_{\mathrm{conv}}.
+\end{equation}
+The modulation and gate projections are zero-initialized. At initialization,
+$g=0$ and the residual branch starts as an identity path. This is the
+AdaGN-Zero-style property: the block learns to enable conditioning progressively
+rather than injecting a large random modulation at the first update. It is close
+in spirit to the adaptive normalization used in diffusion U-Nets and
+Transformers \citep{dhariwal2021diffusion,peebles2023dit}.
+
+\subsection{Classifier-free guidance}
+
+During training, each class label is replaced by the null class with probability
+0.1 \citep{ho2022cfg}. The same network therefore learns both
+$\epsilon_\theta(x_t,t,y)$ and $\epsilon_\theta(x_t,t,\varnothing)$. Sampling uses
+\begin{equation}\label{eq:cfg}
+  \hat v
+  =
+  v_\theta(x_t,t,\varnothing)
+  +
+  s\left[
+    v_\theta(x_t,t,y)
+    -
+    v_\theta(x_t,t,\varnothing)
+  \right],
+\end{equation}
+where $s$ is the guidance scale. Because v is a linear combination of $x_0$ and
+$\epsilon$, the same guidance expression is valid in v-space. The reported samples
+use $s=4.0$. When $s=1$, Eq.~\ref{eq:cfg} reduces to ordinary conditional
+prediction. Guidance therefore changes the strength of the class direction; it does
+not randomly change labels.
+
+\section{Training Protocol}\label{sec:training}
+
+The dataset is split into 2,070 training images and 518 validation images. Images
+are decoded once and cached as uint8 tensors to avoid repeated JPEG decoding during
+the 120 epochs. The cached tensor is converted to $[-1,1]$ on the fly. Training uses
+random horizontal flips, but no crop, color jitter, or external pretrained encoder.
+
+Table~\ref{tab:setup} summarizes the configuration. The model is trained with AdamW,
+cosine learning-rate decay, mixed precision, gradient clipping, and EMA. EMA is not
+a second trained model: there is one gradient-updated model and a shadow parameter
+copy updated by
+\begin{equation}\label{eq:ema}
+  \theta_{\mathrm{ema}}
+  \leftarrow
+  \beta\theta_{\mathrm{ema}}
+  +(1-\beta)\theta,
+\end{equation}
+with $\beta=0.9995$. Validation and final sampling use the EMA weights.
+
+Validation is performed every 10 epochs. For both the raw and EMA model, the
+validation timesteps and Gaussian noise are generated from a fixed seed at each
+validation point, and label dropout is disabled. The checkpoint is selected by EMA
+validation v-loss. This is stricter than reporting a moving average of random
+training batches, but it remains a stochastic estimate over the fixed validation
+set.
+
+\begin{table}[t]
+\caption{Training and model configuration.}
+\label{tab:setup}
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Dataset & Three flower classes; 2,070 train / 518 validation \\
+Resolution & $256\times256$, native source resolution \\
+Backbone & Conditional U-Net, 16,031,939 parameters \\
+Conditioning & Fourier time embedding + learnable class embedding \\
+Modulation & Separate AdaGN-Zero-style scale, shift, and residual gate \\
+Diffusion & Cosine schedule, 1,000 training steps \\
+Prediction & v-prediction, Eq.~\ref{eq:vtarget} \\
+Optimization & AdamW, lr $2\times10^{-4}$, cosine decay, gradient clip 1.0 \\
+Batch & 16 images, mixed precision \\
+EMA & Decay 0.9995 \\
+Guidance & 10\% label dropout; sampling scale 4.0 \\
+Sampler & 100-step deterministic DDIM \\
+Training budget & 120 epochs on one Tesla T4 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Results}\label{sec:results}
+
+\subsection{Training behavior}
+
+All 120 epochs completed in 186.03 minutes. The final training v-loss was 0.06477.
+The EMA validation curve in Figure~\ref{fig:training} starts with a cold-start
+penalty: at epoch 10 its v-loss is 0.36654 because the EMA has not yet caught up
+with the rapidly changing early weights. It falls to 0.12249 by epoch 30, 0.06698
+by epoch 60, and 0.06184 at epoch 120. The raw validation v-loss at the final point
+is 0.06221, so raw and EMA are close after the EMA warm-up.
+
+The late curve is nearly flat but still improving slightly. The selected checkpoint
+is the last validation point because it has the lowest EMA validation v-loss. The
+curve does not support a claim that 300 epochs are required; it also does not prove
+that 120 epochs are globally optimal.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_training.png}
+  \caption{Training v-loss and fixed-seed EMA validation v-loss. The early EMA
+  penalty reflects the moving average's warm-up, not a sudden loss increase in the
+  gradient-updated model.}
+  \label{fig:training}
+\end{figure}
+
+\subsection{Class-conditional samples}
+
+Figure~\ref{fig:samples} shows four samples per class generated from independent
+initial Gaussian noise. All samples use the same EMA weights, guidance scale 4.0,
+and 100 DDIM steps. The rows are visibly different in color and structure:
+astilbe samples contain pink and magenta plume-like regions; bellflower samples
+contain blue-violet petals; calendula samples contain orange and yellow flower
+heads with darker centers.
+
+The improvement over the earlier $64\times64$ model is mainly spatial. At
+$256\times256$, petal boundaries are less blocky, flower centers are more distinct,
+and background texture has more local variation. The model still produces painterly
+or slightly over-smoothed regions, so these images should not be described as
+photorealistic. No external image was used as an initialization or inpainting mask.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_samples.png}
+  \caption{$256\times256$ class-conditional DDIM samples with guidance scale 4.0.
+  Each row is a fixed class and each column starts from independent Gaussian
+  noise.}
+  \label{fig:samples}
+\end{figure}
+
+\subsection{Reverse diffusion}
+
+Figure~\ref{fig:denoising} shows one fixed trajectory per class. At $t=999$ the
+latent is indistinguishable from noise. Large color regions emerge around
+$t\approx 500$; class-specific petal and center structure becomes visible in the
+last few hundred steps; the final image is formed at $t=0$. The trajectory is
+consistent with a working conditional denoiser rather than a deterministic
+image decoder, because the coarse layout is established before fine texture.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_denoising.png}
+  \caption{Reverse DDIM trajectory for one fixed sample from each class. The
+  timestep decreases from left to right.}
+  \label{fig:denoising}
+\end{figure}
+
+\section{Discussion and Limitations}\label{sec:discussion}
+
+The experiment supports three limited conclusions. First, the class-conditioned
+network can be trained stably at $256\times256$ on a T4 within a three-hour budget.
+Second, v-prediction and AdaGN-Zero are numerically consistent in the implemented
+forward, training, recovery, and DDIM paths. Third, the visual result is materially
+better than the earlier low-resolution version.
+
+Several limitations prevent stronger claims. The dataset contains only about two
+thousand images, and all runs use one seed. There is no ablation separating the
+effect of v-prediction, separate conditioning, AdaGN-Zero, attention, and
+resolution. The reported v-loss is an optimization diagnostic, not a perceptual
+metric. No FID, KID, precision-recall, or large-scale human preference study is
+reported. The current class-conditional quality is demonstrated by a small visual
+grid and a trajectory grid, not by a statistically stable classifier consistency
+estimate.
+
+The EMA result also needs careful interpretation. Training loss is computed with the
+gradient-updated model, while validation loss is computed with the EMA model. They
+share the v-MSE definition but not identical weights. The final values being close
+is evidence that the EMA has caught up; it is not a paired comparison of two
+independently trained models.
+
+The model is a conditional convolutional U-Net, not a Diffusion Transformer. DiT
+would tokenize image patches and use transformer blocks with adaptive layer
+normalization \citep{peebles2023dit}. Flow matching is another possible extension:
+it learns a velocity field along a chosen continuous path
+\citep{lipman2023flow}. Neither is claimed here. The present experiment isolates a
+manageable set of changes that can be verified with the available course compute.
+
+\section{Reproducibility}\label{sec:reproducibility}
+
+The training entry point is \texttt{kaggle/highres\_diffusion/train\_frontier\_256.py};
+the fixed 120-epoch command is in \texttt{frontier\_256\_120\_runner.py}. The
+Kaggle kernel identifier is
+\texttt{yuanzelei/mllab2026-frontier-256-vpred-adagn}. The saved EMA state loads
+into \texttt{FrontierDiffuser(1000, 3, 256, 64)} and produces a finite
+$1\times3\times256\times256$ output.
+
+The report artifacts are the training log, metrics JSON, EMA checkpoint, training
+curve, sample grid, and denoising grid stored alongside the report. The unit tests
+cover the v-target identity, v recovery, DDIM shape, AdaGN zero-gate initialization,
+EMA update, and checkpoint round-trip.
+
+\section{Conclusion}\label{sec:conclusion}
+
+This bonus experiment turns the course DDPM into a class-conditional
+$256\times256$ generator. The final model combines separate time and class
+conditions, AdaGN-Zero-style modulation, v-prediction, EMA, classifier-free
+guidance, and DDIM. It trains for 120 epochs in 186 minutes and reaches a best EMA
+validation v-loss of 0.06184. The generated classes are visually distinct and the
+reverse trajectory is coherent. These results establish a working high-resolution
+conditional diffusion pipeline under course-scale resources, while leaving FID/KID,
+multi-seed validation, ablation, and larger-scale human evaluation to future work.
+
+\begingroup
+\small
+\setlength{\bibsep}{2pt}
+\bibliographystyle{plainnat}
+\bibliography{references}
+\endgroup
+
+\end{document}

@@ -1,10 +1,9 @@
-import os
-import sys
-import torch
-import numpy as np
-import torch.optim as optim
-import torch.nn.functional as F
 from argparse import ArgumentParser
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import torch.optim as optim
 
 from utils.train import train
 from utils.scheduler import exponential_decay
@@ -16,10 +15,10 @@ from Autoencoder import Autoencoder, AE_ENCODING_DIM
 
 parser = ArgumentParser()
 parser.add_argument("--model", type=str, default="AE", choices=["VAE", "AE", "MLPAE"])
-parser.add_argument("--optimizer", type=str, default="adam", choices=["adam", "sgd"])
+parser.add_argument("--optimizer", type=str, default=None, choices=["adam", "sgd"])
 parser.add_argument("--epochs", type=int, default=100)
 parser.add_argument("--batch-size", type=int, default=16)
-parser.add_argument("--lr", type=float, default=1e-3)
+parser.add_argument("--lr", type=float, default=None)
 args = parser.parse_args()
 
 # Set seeds
@@ -34,14 +33,14 @@ batch_size = args.batch_size
 num_epochs = args.epochs
 early_stopping_patience = 5
 img_width, img_height = 24, 24
-lr = args.lr
-
 model = Autoencoder(AE_ENCODING_DIM) if args.model == 'AE' \
     else VarAutoencoder(VAE_ENCODING_DIM) if args.model == 'VAE' \
     else MLPAutoencoder(MLPAE_ENCODING_DIM, img_width, img_height)
 loss_fn = VAE_loss_function if args.model == 'VAE' else F.mse_loss
 
-if args.optimizer == "sgd":
+optimizer_name = args.optimizer or ("adam" if args.model == "VAE" else "sgd")
+lr = args.lr if args.lr is not None else (1e-3 if optimizer_name == "adam" else 1.0)
+if optimizer_name == "sgd":
     optimizer = optim.SGD(model.parameters(), lr=lr)
 else:
     optimizer = optim.Adam(model.parameters(), lr=lr)
@@ -57,7 +56,7 @@ model.to(device)
 
 
 # Start training
-train(
+metrics = train(
     optimizer=optimizer,
     scheduler=scheduler,
     model=model,
@@ -70,9 +69,35 @@ train(
     loss_fn=loss_fn,
 )
 
-
-
-
-
-
-
+thresholds = {
+    "MLPAE": (0.03, 0.03),
+    "AE": (0.01, 0.012) if optimizer_name == "adam" else (0.015, None),
+    "VAE": (800.0, 800.0),
+}
+train_threshold, valid_threshold = thresholds[args.model]
+budget_passes = {
+    "MLPAE": True,
+    "AE": (
+        metrics["best_epoch"] < 60
+        if optimizer_name == "sgd"
+        else metrics["best_epoch"] <= 15
+    ),
+    "VAE": metrics["best_epoch"] <= 20,
+}[args.model]
+valid_passes = valid_threshold is None or metrics["valid_loss"] < valid_threshold
+if (
+    budget_passes
+    and metrics["final_train_loss"] < train_threshold
+    and valid_passes
+):
+    print(
+        f"PASS: {args.model} thresholds met "
+        f"(train < {train_threshold}, valid < {valid_threshold})."
+    )
+else:
+    print(
+        f"FAIL: {args.model} thresholds not met "
+        f"(optimizer={optimizer_name}, epochs={args.epochs}, "
+        f"train={metrics['final_train_loss']:.6f}, "
+        f"valid={metrics['valid_loss']:.6f})."
+    )

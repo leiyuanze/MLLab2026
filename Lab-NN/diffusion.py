@@ -1,162 +1,185 @@
+import math
 import os
 from argparse import ArgumentParser
+
+import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
-import numpy as np
-import matplotlib.pyplot as plt
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from utils.scheduler import exponential_decay
 from utils.data_processor import create_flower_dataloaders
 
 
-# Set random seed for reproducibility
-np.random.seed(0)
-torch.manual_seed(0)
-
-# Basic settings
-data_root = "./flowers"  # Path to the dataset root directory
-model_save_path = "./model/BestModel_diffusion.pkl"  # Path to save the trained model
+data_root = "./flowers"
+model_root = "./model"
+log_root = "./log"
 vis_root = "./vis"
-
-# Hyperparameters (adjustable)
-batch_size = 16  # Batch size for training and validation
-num_epochs = 1000  # Number of training epochs
 img_channel = 3
-img_width, img_height = 24, 24
+img_width, img_height = 32, 32
+num_steps = 300
+batch_size = 16
+num_epochs = 150
+learning_rate = 2e-4
+ema_decay = 0.999
+eval_every = 5
 
-device = "cuda" if torch.cuda.is_available() else "mps" if hasattr(torch, "mps") and torch.mps.is_available() else "cpu"
-print(f"using device {device}")
-
-# Diffusion process settings (adjustable)
-num_steps = 300  # Number of steps in the diffusion process
-beta_min = 1e-4  # Minimum value of the beta schedule
-beta_max = 5e-2  # Maximum value of the beta schedule
-
-# Initialize diffusion parameters
-# These parameters define the noise schedule and are crucial for the forward/reverse process
-betas = torch.linspace(-6, 6, num_steps, device=device) # Linearly spaced values for noise schedule
-betas = torch.sigmoid(betas) * (beta_max - beta_min) + beta_min  # Scale sigmoid outputs
-alphas = 1 - betas  # Compute alpha values from beta
-alphas_sqrt = torch.sqrt(alphas)  # Square root of alphas
-alphas_bar = torch.cumprod(alphas, 0)  # Cumulative product of alphas over steps
-alphas_bar_sqrt = torch.sqrt(alphas_bar)  # Square root of cumulative alphas
-one_minus_alphas_bar_sqrt = torch.sqrt(1 - alphas_bar)  # Square root of 1 - cumulative alphas
+device = (
+    "cuda"
+    if torch.cuda.is_available()
+    else "mps"
+    if hasattr(torch, "mps") and torch.mps.is_available()
+    else "cpu"
+)
 
 
-# Define the diffusion model
+def make_beta_schedule(n_steps, device="cpu"):
+    schedule = torch.linspace(-6, 6, n_steps, device=device)
+    return torch.sigmoid(schedule) * (5e-2 - 1e-4) + 1e-4
+
+
+betas = make_beta_schedule(num_steps, device)
+alphas = 1.0 - betas
+alphas_bar = torch.cumprod(alphas, dim=0)
+
+
+class SinusoidalTimeEmbedding(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, t):
+        half = self.dim // 2
+        frequencies = torch.exp(
+            -math.log(10000)
+            * torch.arange(half, device=t.device, dtype=torch.float32)
+            / max(half - 1, 1)
+        )
+        angles = t.float()[:, None] * frequencies[None, :]
+        embedding = torch.cat((angles.sin(), angles.cos()), dim=1)
+        if self.dim % 2:
+            embedding = F.pad(embedding, (0, 1))
+        return embedding
+
+
+class TimeConditionedBlock(nn.Module):
+    def __init__(self, in_channels, out_channels, time_dim):
+        super().__init__()
+        groups = min(8, out_channels)
+        self.norm1 = nn.GroupNorm(groups, in_channels)
+        self.conv1 = nn.Conv2d(in_channels, out_channels, 3, padding=1)
+        self.time_projection = nn.Linear(time_dim, out_channels * 2)
+        self.norm2 = nn.GroupNorm(groups, out_channels)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, 3, padding=1)
+        self.shortcut = (
+            nn.Conv2d(in_channels, out_channels, 1)
+            if in_channels != out_channels
+            else nn.Identity()
+        )
+
+    def forward(self, x, time_embedding):
+        hidden = self.conv1(F.silu(self.norm1(x)))
+        scale, shift = self.time_projection(time_embedding).chunk(2, dim=1)
+        hidden = hidden * (1 + scale[:, :, None, None])
+        hidden = hidden + shift[:, :, None, None]
+        hidden = self.conv2(F.silu(self.norm2(hidden)))
+        return (hidden + self.shortcut(x)) / math.sqrt(2)
+
+
+class SelfAttentionBlock(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        self.norm = nn.GroupNorm(8, channels)
+        self.qkv = nn.Conv2d(channels, channels * 3, 1)
+        self.output = nn.Conv2d(channels, channels, 1)
+
+    def forward(self, x):
+        batch, channels, height, width = x.shape
+        query, key, value = self.qkv(self.norm(x)).chunk(3, dim=1)
+        query = query.reshape(batch, channels, height * width).transpose(1, 2)
+        key = key.reshape(batch, channels, height * width)
+        attention = torch.softmax(
+            query @ key / math.sqrt(channels),
+            dim=-1,
+        )
+        value = value.reshape(batch, channels, height * width)
+        hidden = (value @ attention.transpose(1, 2)).reshape(
+            batch, channels, height, width
+        )
+        return x + self.output(hidden)
+
+
 class Diffuser(nn.Module):
-    def __init__(self, n_steps, img_channels=3):
-        """
-        Initialize a diffusion model. The model predicts the added noise at each time step.
-
-        Args:
-          - n_steps (int): Number of diffusion steps (t).
-          - img_channels (int): Number of image channels (e.g., 3 for RGB images).
-        """
-        super(Diffuser, self).__init__()
-        # TODO: Define an encoder-decoder architecture for epsilon 
-        # prediction, and add time step embeddings to condition the 
-        # predictions.
+    def __init__(self, n_steps, img_channels=3, base_channels=64):
+        super().__init__()
         self.n_steps = n_steps
-        time_dim = 128
-        self.time_embedding = nn.Embedding(n_steps, time_dim)
+        time_dim = 256
+        self.time_embedding = SinusoidalTimeEmbedding(time_dim)
         self.time_mlp = nn.Sequential(
             nn.Linear(time_dim, time_dim),
             nn.SiLU(),
             nn.Linear(time_dim, time_dim),
         )
-        self.enc1 = nn.Conv2d(3, 64, kernel_size=3, stride=2, padding=1)
-        self.enc2 = nn.Conv2d(64, 128, kernel_size=3, stride=2, padding=1)
-        self.mid = nn.Sequential(
-            nn.Conv2d(128, 128, kernel_size=3, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(128, 128, kernel_size=3, padding=1),
-            nn.SiLU(),
-        )
-        self.up1 = nn.ConvTranspose2d(
-            128, 64, kernel_size=4, stride=2, padding=1
-        )
-        self.block1 = nn.Sequential(
-            nn.Conv2d(64, 64, kernel_size=3, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(64, 64, kernel_size=3, padding=1),
-            nn.SiLU(),
-        )
-        self.up2 = nn.ConvTranspose2d(
-            64, img_channels, kernel_size=4, stride=2, padding=1
-        )
+
+        c1 = base_channels
+        c2 = base_channels * 2
+        c3 = base_channels * 4
+        self.input_conv = nn.Conv2d(img_channels, c1, 3, padding=1)
+        self.down1 = nn.Conv2d(c1, c2, 4, stride=2, padding=1)
+        self.block1 = TimeConditionedBlock(c2, c2, time_dim)
+        self.down2 = nn.Conv2d(c2, c3, 4, stride=2, padding=1)
+        self.block2 = TimeConditionedBlock(c3, c3, time_dim)
+        self.mid1 = TimeConditionedBlock(c3, c3, time_dim)
+        self.attention = SelfAttentionBlock(c3)
+        self.mid2 = TimeConditionedBlock(c3, c3, time_dim)
+        self.up1 = nn.ConvTranspose2d(c3, c2, 4, stride=2, padding=1)
+        self.up_block1 = TimeConditionedBlock(c2 + c2, c2, time_dim)
+        self.up2 = nn.ConvTranspose2d(c2, c1, 4, stride=2, padding=1)
+        self.up_block2 = TimeConditionedBlock(c1 + c1, c1, time_dim)
+        self.output_norm = nn.GroupNorm(8, c1)
+        self.output_conv = nn.Conv2d(c1, img_channels, 3, padding=1)
 
     def forward(self, x, t):
-        """
-        Forward pass of the diffusion model:
-        Predict the noise added to x at a given time step t.
-
-        Input:
-          - x (torch.Tensor): Noisy input image, shape (batch_size, img_channels, height, width).
-          - t (torch.Tensor): Time step indices, shape (batch_size,).
-        Output:
-          - Predicted noise, shape same as x.
-        """
-        # TODO: Implement the forward computation for a diffusion model
-        t = t.long()
+        t = t.long().reshape(-1)
+        if t.numel() == 1 and x.shape[0] != 1:
+            t = t.expand(x.shape[0])
         time_embedding = self.time_mlp(self.time_embedding(t))
-        time_embedding = time_embedding[:, :, None, None]
 
-        h1 = F.silu(self.enc1(x))
-        h2 = F.silu(self.enc2(h1))
-        h2 = self.mid(h2 + time_embedding)
-        h = F.silu(self.up1(h2)) + h1
-        h = self.block1(h)
-        return self.up2(h)
+        skip1 = self.input_conv(x)
+        skip2 = self.block1(F.silu(self.down1(skip1)), time_embedding)
+        hidden = self.block2(F.silu(self.down2(skip2)), time_embedding)
+        hidden = self.mid1(hidden, time_embedding)
+        hidden = self.attention(hidden)
+        hidden = self.mid2(hidden, time_embedding)
+        hidden = self.up_block1(
+            torch.cat((F.silu(self.up1(hidden)), skip2), dim=1),
+            time_embedding,
+        )
+        hidden = self.up_block2(
+            torch.cat((F.silu(self.up2(hidden)), skip1), dim=1),
+            time_embedding,
+        )
+        return self.output_conv(F.silu(self.output_norm(hidden)))
 
-    def sample(self, shape, n_steps):
-        """
-        Generate images by iteratively sampling from pure noise.
-
-        Args:
-        - shape (tuple): Shape of the generated images (batch_size, img_channels, height, width).
-        - n_steps (int): Number of diffusion steps.
-
-        Returns:
-        - x_seq (list): List of images at each step of the reverse process.
-        """
+    @torch.no_grad()
+    def sample(self, shape, n_steps=None):
         self.eval()
-
+        n_steps = self.n_steps if n_steps is None else n_steps
         x_t = torch.randn(shape, device=next(self.parameters()).device)
-        x_seq = [x_t]
+        sequence = [x_t]
         for t in reversed(range(n_steps)):
             x_t = self.p_theta_sampling(x_t, t)
-            x_seq.append(x_t)
-        return x_seq
+            sequence.append(x_t)
+        return sequence
 
     def p_theta_sampling(self, x, t):
-        """
-        Estimate x[t-1] given x[t] using the reverse diffusion process.
-
-        Steps:
-        1. Predict the noise added to x[t] using the model.
-        2. Compute the mean of the reverse process based on the formula.
-        3. Optionally add Gaussian noise for stochasticity if t > 0.
-
-        Args:
-        - model (Diffuser): The diffusion model.
-        - x (torch.Tensor): Image at time step t, shape (batch_size, img_channels, height, width).
-        - t (int): Current time step.
-
-        Returns:
-        - x_t_minus_1 (torch.Tensor): Estimated image at time step t-1.
-        """
-        # TODO:
-        # Predict noise using the model and compute the mean for the reverse process.
-        # Add Gaussian noise if t > 0 to simulate the stochastic nature of the process.
         batch_size = x.shape[0]
         t_tensor = torch.full(
             (batch_size,), t, dtype=torch.long, device=x.device
         )
         predicted_noise = self(x, t_tensor)
-
         beta_t = betas.to(x.device)[t].reshape(1, 1, 1, 1)
         alpha_t = alphas.to(x.device)[t].reshape(1, 1, 1, 1)
         alpha_bar_t = alphas_bar.to(x.device)[t].reshape(1, 1, 1, 1)
@@ -167,55 +190,45 @@ class Diffuser(nn.Module):
         else:
             alpha_bar_previous = torch.ones_like(alpha_bar_t)
 
-        mean = (
-            beta_t * torch.sqrt(alpha_bar_previous) / (1 - alpha_bar_t)
-        ) * x
-        mean += (
-            (1 - alpha_bar_previous)
-            * torch.sqrt(alpha_t)
-            / (1 - alpha_bar_t)
-        ) * predicted_noise
+        mean = self.posterior_mean(
+            x,
+            predicted_noise,
+            beta_t,
+            alpha_bar_t,
+            alpha_bar_previous,
+        )
 
-        if t > 0:
-            posterior_variance = (
-                beta_t * (1 - alpha_bar_previous) / (1 - alpha_bar_t)
-            )
-            noise = torch.randn_like(x)
-            x_t_minus_1 = mean + torch.sqrt(posterior_variance) * noise
-        else:
-            x_t_minus_1 = mean
-        return x_t_minus_1
+        if t == 0:
+            return mean
+        posterior_variance = (
+            beta_t * (1 - alpha_bar_previous) / (1 - alpha_bar_t)
+        )
+        noise = torch.randn_like(x)
+        return mean + torch.sqrt(posterior_variance) * noise
+
+    @staticmethod
+    def posterior_mean(
+        x,
+        predicted_noise,
+        beta_t,
+        alpha_bar_t,
+        alpha_bar_previous,
+    ):
+        del alpha_bar_previous
+        alpha_t = 1 - beta_t
+        return (
+            x
+            - beta_t / torch.sqrt(1 - alpha_bar_t) * predicted_noise
+        ) / torch.sqrt(alpha_t)
 
     def save(self, path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         torch.save(self.state_dict(), path)
 
-# Loss function for training
+
 def diffusion_loss_fn(model, x_0):
-    """
-    Compute the training loss for the diffusion model:
-    This function compares the model's predicted noise with the actual noise.
-
-    Steps:
-      1. Randomly sample a batch of time steps t.
-      2. Add Gaussian noise to x_0 to simulate the forward process.
-      3. Predict the noise using the model.
-      4. Compute the mean squared error between predicted and actual noise.
-
-    Args:
-      - model (Diffuser): The diffusion model.
-      - x_0 (torch.Tensor): Original clean image, shape (batch_size, img_channels, height, width).
-
-    Returns:
-      - loss (torch.Tensor): Scalar value representing the loss.
-    """
-    batch_size = x_0.size(0)
-    t = torch.randint(0, num_steps, size=(batch_size,), device=x_0.device)
-    # Randomly sample time steps
-    # TODO:
-    # Compute coefficients for x_0 and noise at step t.
-    # Generate noisy images using the diffusion forward process.
-    # Use the model to predict noise and compute MSE loss.
+    batch_size = x_0.shape[0]
+    t = torch.randint(0, model.n_steps, (batch_size,), device=x_0.device)
     noise = torch.randn_like(x_0)
     alpha_bar_t = alphas_bar.to(x_0.device)[t].reshape(-1, 1, 1, 1)
     noisy_images = (
@@ -223,101 +236,203 @@ def diffusion_loss_fn(model, x_0):
         + torch.sqrt(1 - alpha_bar_t) * noise
     )
     predicted_noise = model(noisy_images, t)
-    return torch.mean((predicted_noise - noise) ** 2)
+    return F.mse_loss(predicted_noise, noise)
 
-# Sampling function with visualization
-def visualize_sampling(model, sample_shape, n_steps, save_path):
-    """Visualize the sampling process during training."""
-    if not os.path.splitext(save_path)[1]:
-        save_path += ".png"
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+def update_ema(ema_state, model_state, decay):
+    with torch.no_grad():
+        for key, value in model_state.items():
+            if value.dtype.is_floating_point:
+                ema_state[key].mul_(decay).add_(
+                    value.detach(), alpha=1 - decay
+                )
+            else:
+                ema_state[key].copy_(value)
+
+
+def evaluate(model, dataloader, device):
+    model.eval()
+    losses = []
+    with torch.no_grad():
+        for images, _ in dataloader:
+            images = images.to(device).float() * 2 - 1
+            losses.append(diffusion_loss_fn(model, images).item())
+    return float(np.mean(losses))
+
+
+def image_from_tensor(image):
+    return (
+        (image.detach().clamp(-1, 1) + 1) / 2
+    ).permute(1, 2, 0).cpu().numpy()
+
+
+def save_sample_grid(model, path, n_images=16):
+    generator = torch.Generator(device="cpu").manual_seed(1234)
+    initial_noise = torch.randn(
+        (n_images, img_channel, img_width, img_height),
+        generator=generator,
+    ).to(next(model.parameters()).device)
     model.eval()
     with torch.no_grad():
-        x_seq = model.sample(sample_shape, n_steps)
-    
-    num_shows = min(10, n_steps)  # Number of steps to display
-    snapshot_indices = np.linspace(
-        0, len(x_seq) - 1, num=num_shows, dtype=int
-    )
-    remaining_steps = np.linspace(
-        n_steps, 0, num=num_shows, dtype=int
-    )
-    fig, axes = plt.subplots(1, num_shows, figsize=(15, 5))
-    for i, ax in enumerate(axes):
-        sequence_index = snapshot_indices[i]
-        image = (
-            x_seq[sequence_index]
-            .squeeze()
-            .permute(1, 2, 0)
-            .detach()
-            .cpu()
-            .numpy()
-        )
-        
-        # Normalize the image to [-1, 1]
-        image_min, image_max = image.min(), image.max()
-        normalized_image = (
-            2 * (image - image_min) / max(image_max - image_min, 1e-8) - 1
-        )
-        
-        # Clip to [-1, 1] for visualization (optional)
-        normalized_image = normalized_image.clip(-1, 1)
-        
-        # Shift back to [0, 1] for imshow visualization
-        imshow_image = (normalized_image + 1) / 2  # [0, 1]
-        
-        ax.imshow(imshow_image)
-        ax.axis('off')
-        ax.set_title(f"t={remaining_steps[i]}")
-    plt.suptitle(f"Sampling Visualization")
-    plt.savefig(save_path)
+        x_t = initial_noise
+        for t in reversed(range(num_steps)):
+            x_t = model.p_theta_sampling(x_t, t)
+    fig, axes = plt.subplots(4, 4, figsize=(8, 8))
+    for index, ax in enumerate(axes.flat):
+        ax.imshow(image_from_tensor(x_t[index]))
+        ax.axis("off")
+    fig.suptitle("DDPM samples from fixed random noise")
+    fig.tight_layout()
+    fig.savefig(path, dpi=220, bbox_inches="tight")
     plt.close(fig)
 
 
-if __name__ == "__main__":
+def save_sampling_trajectory(model, path):
+    generator = torch.Generator(device="cpu").manual_seed(1234)
+    x_t = torch.randn(
+        (1, img_channel, img_width, img_height),
+        generator=generator,
+    ).to(next(model.parameters()).device)
+    sequence = [x_t]
+    model.eval()
+    with torch.no_grad():
+        for t in reversed(range(num_steps)):
+            x_t = model.p_theta_sampling(x_t, t)
+            sequence.append(x_t)
+    indices = np.linspace(0, len(sequence) - 1, num=10, dtype=int)
+    timesteps = np.linspace(num_steps, 0, num=10, dtype=int)
+    fig, axes = plt.subplots(1, 10, figsize=(20, 2.4))
+    for ax, index, timestep in zip(axes, indices, timesteps):
+        ax.imshow(image_from_tensor(sequence[index][0]))
+        ax.set_title(f"t={timestep}", fontsize=9)
+        ax.axis("off")
+    fig.suptitle("DDPM reverse diffusion")
+    fig.tight_layout()
+    fig.savefig(path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+
+
+def main():
+    global num_steps, img_width, img_height, betas, alphas, alphas_bar
+
     parser = ArgumentParser()
     parser.add_argument("--epochs", type=int, default=num_epochs)
+    parser.add_argument("--batch-size", type=int, default=batch_size)
+    parser.add_argument("--num-steps", type=int, default=num_steps)
+    parser.add_argument("--image-size", type=int, default=img_width)
+    parser.add_argument("--base-channels", type=int, default=64)
+    parser.add_argument("--learning-rate", type=float, default=learning_rate)
+    parser.add_argument("--eval-every", type=int, default=eval_every)
     args = parser.parse_args()
-    num_epochs = args.epochs
 
-    # Load data
-    training_dataloader, validation_dataloader = create_flower_dataloaders(
-        batch_size, data_root, img_width, img_height
+    num_steps = args.num_steps
+    img_width = args.image_size
+    img_height = args.image_size
+    betas = make_beta_schedule(num_steps, device)
+    alphas = 1.0 - betas
+    alphas_bar = torch.cumprod(alphas, dim=0)
+
+    torch.manual_seed(0)
+    np.random.seed(0)
+    os.makedirs(model_root, exist_ok=True)
+    os.makedirs(log_root, exist_ok=True)
+    os.makedirs(vis_root, exist_ok=True)
+    print(f"using device {device}")
+    print(
+        f"image_size={img_width} batch_size={args.batch_size} "
+        f"num_steps={num_steps} base_channels={args.base_channels} "
+        f"learning_rate={args.learning_rate}"
     )
 
-    # Initialize model, optimizer, and scheduler
-    model = Diffuser(n_steps=num_steps).to(device)
-    optimizer = optim.Adam(model.parameters(), lr=1e-3)
-    scheduler = exponential_decay(initial_learning_rate=1e-3, decay_rate=0.9, decay_epochs=5)
+    training_loader, validation_loader = create_flower_dataloaders(
+        args.batch_size, data_root, img_width, img_height
+    )
+    model = Diffuser(
+        n_steps=num_steps,
+        img_channels=img_channel,
+        base_channels=args.base_channels,
+    ).to(device)
+    ema_model = Diffuser(
+        n_steps=num_steps,
+        img_channels=img_channel,
+        base_channels=args.base_channels,
+    ).to(device)
+    ema_model.load_state_dict(model.state_dict())
+    ema_state = {
+        key: value.detach().clone()
+        for key, value in ema_model.state_dict().items()
+    }
+    optimizer = AdamW(
+        model.parameters(),
+        lr=args.learning_rate,
+        weight_decay=1e-4,
+    )
+    scheduler = CosineAnnealingLR(
+        optimizer, T_max=max(args.epochs, 1), eta_min=1e-5
+    )
 
-    sample_shape = (1, img_channel, img_width, img_height)  # Shape for visualization samples
+    best_valid_loss = float("inf")
+    best_epoch = -1
+    best_state = None
+    train_losses = []
+    validation_losses = []
+    validation_epochs = []
 
-    # Training loop
-    for epoch in range(num_epochs):
+    for epoch in range(1, args.epochs + 1):
         model.train()
-        learning_rate = scheduler(epoch)
-        for param_group in optimizer.param_groups:
-            param_group["lr"] = learning_rate
-        train_losses = []
-        for images, _ in training_dataloader:
-            images = images.to(device).float()
-            # normalize images input to [-1, 1]
-            images = 2 * images - 1
+        epoch_losses = []
+        for images, _ in training_loader:
+            images = images.to(device).float() * 2 - 1
+            flip_mask = torch.rand(images.shape[0], device=device) < 0.5
+            if flip_mask.any():
+                images[flip_mask] = torch.flip(images[flip_mask], dims=[3])
+            optimizer.zero_grad(set_to_none=True)
             loss = diffusion_loss_fn(model, images)
-            optimizer.zero_grad()
             loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
-            train_losses.append(loss.item())
-        
-        avg_train_loss = sum(train_losses) / len(train_losses)
+            update_ema(ema_state, model.state_dict(), ema_decay)
+            epoch_losses.append(loss.item())
+        scheduler.step()
+        train_loss = float(np.mean(epoch_losses))
+        train_losses.append(train_loss)
 
-        print(f"Epoch: {epoch+1}/{num_epochs}, Train Loss: {avg_train_loss:.4f}")
+        if epoch % args.eval_every == 0 or epoch == args.epochs:
+            ema_model.load_state_dict(ema_state)
+            validation_loss = evaluate(ema_model, validation_loader, device)
+            validation_epochs.append(epoch)
+            validation_losses.append(validation_loss)
+            if validation_loss < best_valid_loss:
+                best_valid_loss = validation_loss
+                best_epoch = epoch
+                best_state = {
+                    key: value.detach().cpu()
+                    for key, value in ema_model.state_dict().items()
+                }
+                torch.save(best_state, os.path.join(model_root, "Best_diffusion.pth"))
+                torch.save(
+                    best_state,
+                    os.path.join(model_root, "BestModel_diffusion.pkl"),
+                )
+            print(
+                f"Epoch: {epoch}/{args.epochs}, Train Loss: {train_loss:.4f}, "
+                f"Valid Loss: {validation_loss:.4f}, Best: {best_valid_loss:.4f}"
+            )
+        else:
+            print(
+                f"Epoch: {epoch}/{args.epochs}, Train Loss: {train_loss:.4f}"
+            )
 
-        # Visualize sampling process every 10 epochs
-        if (epoch + 1) % 10 == 0:
-            visualize_sampling(model, sample_shape, num_steps, os.path.join(vis_root, f"random_images_diffusion_epoch_{epoch + 1}"))
+    if best_state is None:
+        raise RuntimeError("No EMA checkpoint was created")
+    model.load_state_dict(best_state)
+    model.eval()
+    save_sample_grid(model, os.path.join(vis_root, "random_images_diffusion.png"))
+    print(
+        f"Best epoch: {best_epoch}, best validation noise MSE: "
+        f"{best_valid_loss:.6f}"
+    )
 
-    model.save(model_save_path)
-    model.save("./model/Best_diffusion.pth")
-    model.save("./model/BestModel_diffusion.pkl")
-    visualize_sampling(model, sample_shape, num_steps, os.path.join(vis_root, "random_images_diffusion"))
+
+if __name__ == "__main__":
+    main()
