@@ -9,7 +9,9 @@ __pycache__/
 # Temporary files
 tmp/
 submission_stage/
+full_submission_stage/
 Lab-NN_submission.zip
+MLLab2026_submission.zip
 kaggle/smoke_output*/
 kaggle/highres_output/
 Lab-NN/report_frontier/report.aux

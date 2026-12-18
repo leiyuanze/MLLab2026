@@ -267,7 +267,7 @@ class SSMO_optimizer():
             Ei = self.compute_E(x_train[i], y_train[i])
             Ej = self.compute_E(x_train[j], y_train[j])
             aj_new = self.alpha[j] + y_train[j] * (Ei - Ej) / eta
-            return float(np.clip(aj_new, L, H))
+            return float(np.asarray(np.clip(aj_new, L, H)).reshape(-1)[0])
         else:
             # Evaluate objective function at a1 = L and a1 = H
             
